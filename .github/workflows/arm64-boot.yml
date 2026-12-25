@@ -1,0 +1,75 @@
+name: Android ARM64 boot smoke test
+on:
+  push:
+    paths:
+      - '.github/workflows/arm64-boot.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  android-boot:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - name: Verify ARM64 runner and kernel
+        shell: bash
+        run: |
+          set -euxo pipefail
+          uname -a
+          test "$(uname -m)" = aarch64
+          free -h
+          df -h /
+          if ! command -v adb >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y adb
+          fi
+          if ! sudo modprobe binder_linux devices=binder,hwbinder,vndbinder; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+            sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
+          fi
+          grep -w binder /proc/filesystems
+          docker version
+      - name: Boot official Android 10 ARM64 image
+        shell: bash
+        run: |
+          set -euxo pipefail
+          image=redroid/redroid:10.0.0-latest
+          docker pull --platform linux/arm64 "$image"
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = arm64
+          docker run -d --name android-smoke --privileged --platform linux/arm64 \
+            -p 127.0.0.1:5555:5555 "$image" \
+            androidboot.redroid_width=540 androidboot.redroid_height=960 \
+            androidboot.redroid_dpi=240 androidboot.redroid_fps=15 androidboot.use_memfd=1
+          ready=0
+          for i in $(seq 1 36); do
+            adb connect 127.0.0.1:5555 || true
+            boot="$(timeout 8 adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$boot" = 1 ]; then ready=1; break; fi
+            sleep 5
+          done
+          test "$ready" = 1
+          version="$(adb -s 127.0.0.1:5555 shell getprop ro.build.version.release | tr -d '\r')"
+          abi="$(adb -s 127.0.0.1:5555 shell getprop ro.product.cpu.abilist | tr -d '\r')"
+          echo "Android version: $version"
+          echo "ABI: $abi"
+          test "$version" = 10
+          [[ "$abi" == *arm64-v8a* ]]
+          adb -s 127.0.0.1:5555 shell input keyevent KEYCODE_HOME
+          sleep 3
+          adb -s 127.0.0.1:5555 exec-out screencap -p > android-home.png
+          python3 -c 'from pathlib import Path; data=Path("android-home.png").read_bytes(); assert data.startswith(bytes([137,80,78,71,13,10,26,10])) and len(data)>1000; print("Valid Android screenshot:",len(data),"bytes")'
+      - name: Upload screenshot evidence
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-arm64-home
+          path: android-home.png
+          retention-days: 3
+      - name: Cleanup temporary CI instance
+        if: always()
+        shell: bash
+        run: |
+          docker logs --tail 120 android-smoke 2>/dev/null || true
+          adb disconnect 127.0.0.1:5555 || true
+          docker rm -f android-smoke 2>/dev/null || true
