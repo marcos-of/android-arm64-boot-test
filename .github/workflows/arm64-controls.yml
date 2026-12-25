@@ -1,0 +1,93 @@
+name: Android ARM64 control smoke test
+on:
+  push:
+    paths:
+      - '.github/workflows/arm64-controls.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  control-test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 12
+    steps:
+      - name: Initialize isolated Android
+        shell: bash
+        run: |
+          set -euxo pipefail
+          test "$(uname -m)" = aarch64
+          if ! command -v adb >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y adb
+          fi
+          if ! sudo modprobe binder_linux devices=binder,hwbinder,vndbinder; then
+            sudo apt-get update
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)" || true
+            sudo modprobe binder_linux devices=binder,hwbinder,vndbinder
+          fi
+          grep -w binder /proc/filesystems
+          image=redroid/redroid:10.0.0-latest
+          docker pull --platform linux/arm64 "$image"
+          test "$(docker image inspect --format '{{.Architecture}}' "$image")" = arm64
+          docker run -d --name android-smoke --privileged --platform linux/arm64 \
+            -p 127.0.0.1:5555:5555 "$image" \
+            androidboot.redroid_width=540 androidboot.redroid_height=960 \
+            androidboot.redroid_dpi=240 androidboot.redroid_fps=15 androidboot.use_memfd=1
+          ready=0
+          for i in $(seq 1 36); do
+            adb connect 127.0.0.1:5555 || true
+            boot="$(timeout 8 adb -s 127.0.0.1:5555 shell getprop sys.boot_completed 2>/dev/null | tr -d '\r' || true)"
+            if [ "$boot" = 1 ]; then ready=1; break; fi
+            sleep 5
+          done
+          test "$ready" = 1
+      - name: Verify navigation and screen changes
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p evidence
+          serial=127.0.0.1:5555
+          adb -s "$serial" shell input keyevent KEYCODE_HOME
+          sleep 2
+          adb -s "$serial" exec-out screencap -p > evidence/home.png
+          adb -s "$serial" shell am start -W -a android.settings.SETTINGS
+          sleep 3
+          adb -s "$serial" shell dumpsys activity activities > evidence/settings-activity.txt
+          grep -E 'mResumedActivity|topResumedActivity' evidence/settings-activity.txt | grep -F 'com.android.settings'
+          adb -s "$serial" exec-out screencap -p > evidence/settings.png
+          adb -s "$serial" shell input swipe 275 760 275 320 350
+          sleep 2
+          adb -s "$serial" exec-out screencap -p > evidence/settings-after-swipe.png
+          adb -s "$serial" shell input keyevent KEYCODE_HOME
+          sleep 2
+          adb -s "$serial" shell dumpsys activity activities > evidence/home-activity.txt
+          grep -Ei 'mResumedActivity|topResumedActivity' evidence/home-activity.txt | grep -Ei 'launcher|quickstep'
+          adb -s "$serial" exec-out screencap -p > evidence/home-return.png
+          python3 - <<'PY'
+          from pathlib import Path
+          import hashlib
+          names = ["home", "settings", "settings-after-swipe", "home-return"]
+          frames = {name: (Path("evidence") / (name+".png")).read_bytes() for name in names}
+          for name, data in frames.items():
+              assert len(data)>1000 and data.startswith(bytes([137,80,78,71,13,10,26,10])), name
+              print(name, len(data), hashlib.sha256(data).hexdigest())
+          assert frames["home"] != frames["settings"], "Settings did not change the screen"
+          assert frames["settings"] != frames["settings-after-swipe"], "Swipe did not change the screen"
+          assert frames["settings-after-swipe"] != frames["home-return"], "Home did not change the screen"
+          print("Navigation, application opening, swipe, and Home verified")
+          PY
+      - name: Upload UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: arm64-control-evidence
+          path: evidence/*.png
+          if-no-files-found: warn
+          retention-days: 3
+      - name: Cleanup temporary CI instance
+        if: always()
+        shell: bash
+        run: |
+          docker logs --tail 60 android-smoke 2>/dev/null || true
+          adb disconnect 127.0.0.1:5555 || true
+          docker rm -f android-smoke 2>/dev/null || true
